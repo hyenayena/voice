@@ -1,0 +1,16 @@
+#!/bin/sh
+# What the speech worker (engine/worker.py) needs from the system: ONNX Runtime, NumPy and num2words for Python, from
+# Alpine's own packages. Runs as root while the yenapi image is built; the models come later (voice setup).
+set -eu
+
+if python3 -c 'import numpy, num2words, onnxruntime' 2>/dev/null; then
+	echo "voice: the speech packages are installed"
+	exit 0
+fi
+if [ "$(id -u)" = 0 ] && command -v apk >/dev/null 2>&1; then
+	apk add --no-cache py3-numpy py3-num2words py3-onnxruntime
+	python3 -c 'import numpy, num2words, onnxruntime'
+	exit 0
+fi
+# A module installed into a running container: its image is read-only, so the packages come with the next build.
+echo "voice: the speech packages come with the image; rebuild it on the server: ./yenapi build, then ./yenapi rebuild"
