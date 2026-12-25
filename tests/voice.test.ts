@@ -284,29 +284,51 @@ test('ElevenLabs hears a recording and streams speech with a Ukrainian voice of 
 	assert.equal(seen.some(s => s.url.includes('the-key') || s.body.includes('the-key')), false);
 });
 
-test('ElevenLabs\' refusals are told in words of ours, without its message', async t => {
+test('each refusal of ElevenLabs has its own short reason, and its own words in the detail without the key', async t => {
 	let status = 0;
 	let detail: unknown;
 	const make = await elevenLabs(t, (_req, _body, res) => {
 		res.statusCode = status;
 		res.end(typeof detail === 'string' ? detail : JSON.stringify({detail}));
 	});
-	const cases: [number, unknown, RegExp][] = [
-		[401, {code: 'invalid_api_key', message: 'SECRET'}, /refused the key.*account secret/],
-		[401, {status: 'quota_exceeded', message: 'SECRET'}, /credits are used up/],
-		[402, {code: 'insufficient_credits', message: 'SECRET'}, /credits are used up/],
-		[403, {code: 'insufficient_permissions', message: 'SECRET'}, /lacks a permission/],
-		[403, {code: 'subscription_required', message: 'SECRET'}, /paid plan/],
-		[404, {code: 'voice_not_found', message: 'SECRET'}, /voice voices/],
-		[429, {code: 'concurrent_limit_exceeded', message: 'SECRET'}, /try again/],
-		[503, 'SECRET', /answered 503/],
-		[422, [{msg: 'SECRET'}], /answered 422/],
+	const library = 'Free users cannot use library voices via the API. Please upgrade your subscription to use this voice.';
+	const noTts = 'The API key you used is missing the permission text_to_speech to execute this operation.';
+	const quota = 'This request exceeds your quota of 131000. You have 132 credits remaining, while 200 credits are required for this request.';
+	// The shapes of ElevenLabs' error page and of answers its users published.
+	const cases: [number, unknown, RegExp, RegExp][] = [
+		[401, {status: 'invalid_api_key', message: 'Invalid API key'}, /refused the key$/, /account secret .*401 invalid_api_key, "Invalid API key"/],
+		[402, {type: 'payment_required', code: 'paid_plan_required', message: library, status: 'payment_required'}, /voice needs a paid plan$/, /voice voices.*402 paid_plan_required, "Free users/],
+		[402, {status: 'payment_required', message: library}, /voice needs a paid plan$/, /free plan cannot use Voice Library/],
+		[402, {type: 'payment_required', code: 'insufficient_credits', message: 'Your account does not have enough credits for this operation.'}, /^Not enough ElevenLabs credits$/, /app\/subscription/],
+		[402, {type: 'payment_required', code: 'something_new', message: 'Pay'}, /asks for a payment$/, /credits or the plan.*402 something_new, "Pay"/],
+		[401, {type: 'invalid_request', code: 'quota_exceeded', message: quota, status: 'quota_exceeded', request_id: '96d880fce45fefbca33c4d4a55756703'}, /^Not enough ElevenLabs credits$/, /132 credits remaining/],
+		[401, {status: 'quota_exceeded', message: 'This request exceeds the quota of your API key.'}, /credit limit of the ElevenLabs key/, /developers\/api-keys/],
+		[401, {status: 'missing_permissions', message: noTts}, /lacks the permission Text to Speech$/, /text_to_speech/],
+		[403, {type: 'authorization_error', code: 'insufficient_permissions', message: 'No'}, /lacks the permission Text to Speech$/, /403/],
+		[403, {type: 'authorization_error', code: 'subscription_required', message: 'No'}, /plan does not allow this$/, /app\/subscription/],
+		[401, {status: 'detected_unusual_activity', message: 'Unusual activity detected.'}, /switched off the free plan/, /VPN/],
+		[404, {type: 'not_found', code: 'voice_not_found', message: 'No'}, /no longer has this voice/, /voice voices/],
+		[429, {type: 'rate_limit_error', code: 'concurrent_limit_exceeded', message: 'No'}, /try again/, /429/],
+		[403, {status: 'output_format_not_allowed', message: 'Not for\u001b[31m the-key or sk_0123456789'}, /^ElevenLabs answered 403 output_format_not_allowed$/, /"Not for.* \[key\] or \[key\]"/],
+		[503, 'html', /^ElevenLabs answered 503$/, /503/],
+		[422, [{msg: 'No'}], /^ElevenLabs answered 422$/, /422/],
 	];
-	for (const [s, d, words] of cases) {
+	for (const [s, d, short, whole] of cases) {
 		status = s;
 		detail = d;
-		await assert.rejects(all(make().speak('a', 'englishVoice1')), (err: Error) => err instanceof VoiceError && words.test(err.message) && !err.message.includes('SECRET'));
+		await assert.rejects(all(make().speak('a', 'englishVoice1')), (err: Error) => {
+			assert.ok(err instanceof VoiceError);
+			assert.match(err.message, short);
+			assert.ok(err.message.length <= 80, err.message);
+			assert.match(err.detail ?? '', whole);
+			assert.doesNotMatch(err.detail ?? '', /the-key|sk_0|\u001b/);
+			return true;
+		});
 	}
+	status = 401;
+	detail = {status: 'missing_permissions', message: 'No'};
+	await assert.rejects(make().hear(Buffer.alloc(6400)), /permission Speech to Text$/);
+	await assert.rejects(all(make().speak('a', 'auto')), /permission Voices \(read\)$/);
 	status = 200;
 	detail = 'html';
 	await assert.rejects(make().hear(Buffer.alloc(6400)), /not understood/);
@@ -319,6 +341,76 @@ test('ElevenLabs\' refusals are told in words of ours, without its message', asy
 	const stop = new AbortController();
 	const hang = await elevenLabs(t, () => stop.abort());
 	await assert.rejects(hang().hear(Buffer.alloc(6400), stop.signal), (err: Error) => !(err instanceof VoiceError));
+});
+
+test('without a chosen voice ElevenLabs speaks with the best one the plan allows, and says when there is none', async t => {
+	const library = (id: string) => ({voice_id: id, name: id, category: 'professional', is_owner: false, sharing: {status: 'copied'}, verified_languages: [{language: 'uk'}]});
+	let voices: unknown[] = [];
+	let paid = false;
+	const asked: string[] = [];
+	const make = await elevenLabs(t, (req, _body, res) => {
+		if (req.url?.startsWith('/v2/voices')) return void res.end(JSON.stringify({voices}));
+		const id = /text-to-speech\/(\w+)/.exec(req.url ?? '')?.[1] ?? '';
+		asked.push(id);
+		if (paid || !id.startsWith('library')) return void res.end(Buffer.alloc(4));
+		res.statusCode = 402;
+		res.end(JSON.stringify({detail: {type: 'payment_required', code: 'paid_plan_required', message: 'Free users cannot use library voices via the API.', status: 'payment_required'}}));
+	});
+	const premade = {voice_id: 'premadeVoice1', name: 'Old', category: 'premade', is_owner: false};
+	voices = [premade, library('libraryVoice1'), library('libraryVoice2'), {voice_id: 'ownVoice0001', name: 'Own', category: 'generated', is_owner: true}];
+	const free = make();
+	assert.equal(free.picked, undefined);
+	await all(free.speak('Привіт', 'auto'));
+	await all(free.speak('Привіт', 'auto'));
+	assert.deepEqual(asked.splice(0), ['libraryVoice1', 'ownVoice0001', 'ownVoice0001']);
+	assert.equal(free.picked, 'ownVoice0001');
+	assert.deepEqual((await free.voices()).map(v => v.library), [true, true, false, false]);
+
+	voices = [library('libraryVoice1'), premade];
+	await all(make().speak('Привіт', 'auto'));
+	assert.deepEqual(asked.splice(0), ['libraryVoice1', 'premadeVoice1']);
+
+	voices = [library('libraryVoice1'), library('libraryVoice2')];
+	const none = make();
+	for (let i = 0; i < 2; i++) await assert.rejects(all(none.speak('Привіт', 'auto')), (err: Error) => err instanceof VoiceError && /No ElevenLabs voice works on this plan/.test(err.message) && /Voice Design/.test(err.detail ?? ''));
+	assert.deepEqual(asked.splice(0), ['libraryVoice1', 'libraryVoice1']);
+	// A voice the user chose is never swapped for another.
+	await assert.rejects(all(make().speak('Привіт', 'libraryVoice2')), /needs a paid plan/);
+	assert.deepEqual(asked.splice(0), ['libraryVoice2']);
+	paid = true;
+	await all(make().speak('Привіт', 'auto'));
+	assert.deepEqual(asked, ['libraryVoice1']);
+});
+
+test('voice status tells why the last request failed, until one succeeds or the provider changes', async () => {
+	const settings = new Settings(await temp(), noopLog);
+	let fail = true;
+	const cloud: Engine = {
+		problem: async () => undefined,
+		hear: async () => 'text',
+		async *speak() {
+			if (fail) throw new VoiceError('Short', 'The whole reason');
+			yield Buffer.alloc(2);
+		},
+		warm: () => undefined,
+	};
+	const s = new VoiceService({local: fakeEngine('local', []), gemini: cloud, elevenlabs: cloud}, settings, noopLog);
+	await settings.set('speak', 'elevenlabs');
+	const cmd = createVoiceCommand({service: s, settings, models: {missing: async () => []}} as unknown as VoiceRuntime);
+	const run = async (...args: string[]): Promise<string> => {
+		const out: string[] = [];
+		await cmd.run(args, {print: t => out.push(t), clear() {}, exit() {}});
+		return out.join('\n');
+	};
+	assert.doesNotMatch(await run('status'), /last time/);
+	await assert.rejects(run('test'), /The whole reason/);
+	assert.match(await run('status'), /Speaking\s+ElevenLabs ready\s+last time: The whole reason/);
+	await settings.set('speak', 'gemini');
+	assert.doesNotMatch(await run('status'), /last time/);
+	await settings.set('speak', 'elevenlabs');
+	fail = false;
+	await all(s.speak('hi'));
+	assert.equal((await s.status()).speak.last, undefined);
 });
 
 test('Gemini hears and ElevenLabs speaks: the local engine is not even asked', async () => {
@@ -341,11 +433,11 @@ test('Gemini hears and ElevenLabs speaks: the local engine is not even asked', a
 
 test('voice voices lists the account\'s voices and keeps the chosen one', async () => {
 	const settings = new Settings(await temp(), noopLog);
-	const cmd = createVoiceCommand({settings, elevenlabs: {voices: async () => [{id: 'ukrainian0001', name: 'Леся', category: 'professional', ukrainian: true}]}} as unknown as VoiceRuntime);
+	const cmd = createVoiceCommand({settings, elevenlabs: {voices: async () => [{id: 'ukrainian0001', name: 'Леся', category: 'professional', ukrainian: true, library: true}]}} as unknown as VoiceRuntime);
 	const out: string[] = [];
 	const run = (...args: string[]) => cmd.run(args, {print: t => out.push(t), clear() {}, exit() {}});
 	await run('voices');
-	assert.match(out.join('\n'), /● ukrainian0001\s+Леся\s+Ukrainian/);
+	assert.match(out.join('\n'), /● ukrainian0001\s+Леся\s+Ukrainian\s+Voice Library: needs a paid plan/);
 	await run('voices', 'ukrainian0001');
 	assert.equal((await settings.load()).elevenlabsVoice, 'ukrainian0001');
 	await assert.rejects(async () => run('voices', 'someoneElse1'), /no such voice/);

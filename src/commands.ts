@@ -2,25 +2,31 @@ import type {Command, CommandContext, StyledBlock} from '../../../src/api.js';
 import {VOICE_BYTES_PER_SECOND} from './config.js';
 import {commandError, line, printStyled, sanitizeText, span} from './deps/core.js';
 import {AUTO_VOICE, VOICE_ID, type ElevenLabsEngine} from './elevenlabs.js';
+import {VoiceError} from './engine.js';
 import type {Models} from './models.js';
 import type {Side, VoiceService} from './service.js';
 import {voiceTab, type Settings} from './settings.js';
 
-export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings; elevenlabs: Pick<ElevenLabsEngine, 'voices'>};
+export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings; elevenlabs: Pick<ElevenLabsEngine, 'voices' | 'picked'>};
 
 const NAMES = {local: 'local', gemini: 'Gemini', elevenlabs: 'ElevenLabs'} as const;
 const mb = (bytes: number): string => `${Math.max(1, Math.round(bytes / 1e6))} MB`;
-const failed = (err: unknown): Error => commandError('failed', sanitizeText(err instanceof Error ? err.message : 'failed', 200));
+const failed = (err: unknown): Error => commandError('failed', sanitizeText(err instanceof VoiceError && err.detail ? err.detail : err instanceof Error ? err.message : 'failed', 600));
 
 const row = (label: string, s: Side): StyledBlock =>
 	line(span(label.padEnd(13), {tone: 'muted'}), `${NAMES[s.provider]} `, s.ready ? span('ready', {tone: 'ok'}) : span(sanitizeText(s.problem ?? 'not ready', 200), {tone: 'warn'}));
+
+/** The last request of a side, when it failed. */
+const lastRow = (s: Side): StyledBlock[] => (s.last ? [line(span(''.padEnd(13)), span(`last time: ${sanitizeText(s.last, 600)}`, {tone: 'warn'}))] : []);
 
 async function status(rt: VoiceRuntime, ctx: CommandContext): Promise<void> {
 	const [s, prefs, missing] = await Promise.all([rt.service.status(), rt.settings.load(), rt.models.missing()]);
 	const size = missing.reduce((n, f) => n + f.size, 0);
 	printStyled(ctx, [
 		row('Recognition', s.hear),
+		...lastRow(s.hear),
 		row('Speaking', s.speak),
+		...lastRow(s.speak),
 		line(span('Voices'.padEnd(13), {tone: 'muted'}), `local ${prefs.localVoice}, Gemini ${prefs.geminiVoice}, ElevenLabs ${prefs.elevenlabsVoice}`),
 		line(span('Local models'.padEnd(13), {tone: 'muted'}), missing.length === 0 ? 'downloaded' : `${mb(size)} to download: voice setup`),
 		line(span('The provider and the voices are chosen in the settings, tab Voice', {tone: 'muted'})),
@@ -53,7 +59,7 @@ async function voices(rt: VoiceRuntime, ctx: CommandContext, chosen: string | un
 	if (chosen !== undefined && chosen !== AUTO_VOICE && !VOICE_ID.test(chosen)) throw commandError('usage', 'A voice is given by its id, see voice voices; "auto" picks one');
 	if (chosen === AUTO_VOICE) {
 		await rt.settings.set('elevenlabsVoice', AUTO_VOICE);
-		return ctx.print('✓ ElevenLabs speaks with the first voice of voice voices');
+		return ctx.print('✓ ElevenLabs speaks with the first voice of voice voices that your plan allows');
 	}
 	const all = await rt.elevenlabs.voices(ctx.signal).catch(err => {
 		throw failed(err);
@@ -66,10 +72,10 @@ async function voices(rt: VoiceRuntime, ctx: CommandContext, chosen: string | un
 	}
 	if (all.length === 0) return ctx.print('The ElevenLabs account has no voices: add one in My Voices there');
 	const {elevenlabsVoice} = await rt.settings.load();
-	const used = elevenlabsVoice === AUTO_VOICE ? all[0]?.id : elevenlabsVoice;
+	const used = elevenlabsVoice === AUTO_VOICE ? (rt.elevenlabs.picked ?? all[0]?.id) : elevenlabsVoice;
 	printStyled(ctx, [
 		...all.map(v =>
-			line(v.id === used ? span('● ', {tone: 'ok'}) : '  ', `${v.id}  ${sanitizeText(v.name, 60)}`, span(`${v.ukrainian ? '  Ukrainian' : ''}${v.category === 'premade' ? '  leaves ElevenLabs on 31 December 2026' : ''}`, {tone: 'muted'})),
+			line(v.id === used ? span('● ', {tone: 'ok'}) : '  ', `${v.id}  ${sanitizeText(v.name, 60)}`, span(`${v.ukrainian ? '  Ukrainian' : ''}${v.library ? '  Voice Library: needs a paid plan' : ''}${v.category === 'premade' ? '  leaves ElevenLabs on 31 December 2026' : ''}`, {tone: 'muted'})),
 		),
 		line(span('Choose one: voice voices <id>, or voice voices auto', {tone: 'muted'})),
 	]);
@@ -117,7 +123,7 @@ export function createVoiceCommand(rt: VoiceRuntime): Command {
 				usage: 'voice voices [voice]',
 				description: 'The voices of your ElevenLabs account, or the one to speak with',
 				agent: 'confirm',
-				args: [{name: 'voice', description: 'Its id in the list; auto: the first of the list, Ukrainian ones before others', optional: true}],
+				args: [{name: 'voice', description: 'Its id in the list; auto: the first of the list that your plan allows, Ukrainian ones before others', optional: true}],
 			},
 			{
 				name: 'test',

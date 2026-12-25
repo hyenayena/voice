@@ -1,6 +1,6 @@
 {
 	"name": "voice",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"category": "io",
 	"description": "Speech for other modules: speech to text and text to speech, on this server, through Gemini or ElevenLabs",
 	"runtime": "node",

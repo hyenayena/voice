@@ -8,5 +8,13 @@ export type Engine = {
 	warm(what: 'hear' | 'speak'): void;
 };
 
-/** An error whose message is meant for the user. */
-export class VoiceError extends Error {}
+/** An error whose message is meant for the user, short enough for a small screen. */
+export class VoiceError extends Error {
+	/** The whole reason for the console: what to do, and what the provider itself said. */
+	readonly detail: string | undefined;
+
+	constructor(message: string, detail?: string) {
+		super(message);
+		this.detail = detail;
+	}
+}

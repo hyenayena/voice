@@ -17,8 +17,8 @@ A provider that fails says so; yena never switches to another one by itself. The
 ## Setup
 - **Local**: the Python packages (ONNX Runtime, NumPy, num2words) come with the image: after `mod install voice` build it again on the server (`./yenapi build`, then `./yenapi rebuild`). Then once `voice setup`: it downloads the models from Hugging Face, each pinned to one revision and checked by SHA-256.
 - **Gemini**: `account add <name> --kind gemini-key`, `account secret <name> key`, `account grant voice`, then choose Gemini in the settings.
-- **ElevenLabs**: the same with `--kind elevenlabs-key` (account 0.9.11; with an older one make the kind first: `account kind add elevenlabs-key key:secret!`). The key needs Text to Speech, Speech to Text and Voices (read). `voice voices` lists the voices of your account and `voice voices <id>` chooses one; until then the first of the list speaks, Ukrainian ones before others. ElevenLabs' default voices end on 31 December 2026, and its free plan cannot use Voice Library voices through the API.
-- `voice status` says what is chosen and what is missing; `voice test` says a phrase and recognises it again.
+- **ElevenLabs**: the same with `--kind elevenlabs-key` (account 0.9.11; with an older one make the kind first: `account kind add elevenlabs-key key:secret!`). The key needs Text to Speech, Speech to Text and Voices (read). `voice voices` lists the voices of your account and `voice voices <id>` chooses one; until then the first of the list that your plan allows speaks, Ukrainian ones before others. The free plan cannot use Voice Library voices through the API, so there it speaks with a voice of your own or a default one; the default voices end on 31 December 2026, and accounts made since March 2026 have none.
+- `voice status` says what is chosen, what is missing and why the last request failed (what to do, and the provider's own words; a device shows only the short reason); `voice test` says a phrase and recognises it again.
 
 ## Commands (`help voice`)
 - `voice status` (safe): the chosen providers and whether they are ready.
@@ -32,7 +32,7 @@ A provider that fails says so; yena never switches to another one by itself. The
 - `transcribe(pcm, {signal})`: the text of a recording of at most 120 s, empty when nothing was said.
 - `speak(text, {signal})`: the speech in parts as they are made; at most 4000 characters.
 - `warm()`: gets the chosen providers ready, for the moment a recording starts.
-- `VoiceError`: its message is meant for the user. `SpokenText`: Markdown that is still being written → sentences to read aloud, without code blocks.
+- `VoiceError`: its message is meant for the user and short; `detail` is the whole reason, for a console. `SpokenText`: Markdown that is still being written → sentences to read aloud, without code blocks.
 
 A module that can do without speech loads this one only when it is installed (`yena.json` marks it `optional`).
 
