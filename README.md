@@ -9,7 +9,7 @@ Chosen in yena's settings, tab **Voice**, separately for recognition and for spe
 |---|---|---|
 | Recognition | [Parakeet TDT 0.6B v3](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), 25 European languages, Ukrainian and English among them | `gemini-transcribe-1` |
 | Speaking | [liltts](https://huggingface.co/skypro1111/liltts), Ukrainian, voices Siren and Boyd; English words are read in a Ukrainian way | `gemini-3.8-flash-tts`; Ukrainian is not on Google's list of its languages |
-| Needs | about 740 MB on disk, about 1 GB of memory while in use | a Gemini API key |
+| Needs | about 740 MB of models and 190–220 MB of packages in the image; memory while in use: about 0.9 GB, 1.6 GB after a one-minute recording | a Gemini API key |
 | Your voice and text | stay on this server | go to Google |
 
 A provider that fails says so; yena never switches to the other one by itself.
