@@ -1,12 +1,12 @@
 import type {Logger} from '../../../src/api.js';
 import {LIMITS, VOICE_BYTES_PER_SECOND, type ProviderId} from './config.js';
 import {VoiceError, type Engine} from './engine.js';
-import {DEFAULTS, type Settings, type VoicePrefs} from './settings.js';
+import {DEFAULTS, voiceOf, type Settings, type VoicePrefs} from './settings.js';
 
 export type Side = {provider: ProviderId; ready: boolean; /** Why not, in words for the user. */ problem?: string};
 export type VoiceStatus = {hear: Side; speak: Side};
 
-/** Speech for other modules, through the provider the user chose. A provider that fails is never swapped for the other. */
+/** Speech for other modules, through the provider the user chose. A provider that fails is never swapped for another. */
 export class VoiceService {
 	readonly #engines: Record<ProviderId, Engine>;
 	readonly #settings: Settings;
@@ -62,7 +62,7 @@ export class VoiceService {
 		const {engine, prefs} = await this.#ready('speak');
 		const from = Date.now();
 		let bytes = 0;
-		for await (const pcm of engine.speak(text, prefs.speak === 'local' ? prefs.localVoice : prefs.geminiVoice, opts.signal)) {
+		for await (const pcm of engine.speak(text, voiceOf(prefs), opts.signal)) {
 			bytes += pcm.length;
 			yield pcm;
 		}

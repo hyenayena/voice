@@ -2,7 +2,7 @@
 export const VOICE_RATE = 16_000;
 export const VOICE_BYTES_PER_SECOND = VOICE_RATE * 2;
 
-export const PROVIDERS = ['local', 'gemini'] as const;
+export const PROVIDERS = ['local', 'gemini', 'elevenlabs'] as const;
 export type ProviderId = (typeof PROVIDERS)[number];
 
 export const LOCAL_VOICES = ['Siren', 'Boyd'] as const;
@@ -12,6 +12,12 @@ export const GEMINI = {
 	url: 'https://generativelanguage.googleapis.com/v1beta/interactions',
 	hear: 'gemini-transcribe-1',
 	speak: 'gemini-3.8-flash-tts',
+} as const;
+
+export const ELEVENLABS = {
+	url: 'https://api.elevenlabs.io',
+	hear: 'scribe_v3',
+	speak: 'eleven_flash_v2_5',
 } as const;
 
 export const LIMITS = {
@@ -26,4 +32,6 @@ export const LIMITS = {
 	stallMs: 60_000,
 	cloudMs: 60_000,
 	cloudBytes: 32 * 1024 * 1024,
+	/** How long the voice found for "auto" is used before the account's voices are asked again. */
+	voicesMs: 60 * 60_000,
 } as const;

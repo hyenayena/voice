@@ -1,13 +1,14 @@
 import type {Command, CommandContext, StyledBlock} from '../../../src/api.js';
 import {VOICE_BYTES_PER_SECOND} from './config.js';
 import {commandError, line, printStyled, sanitizeText, span} from './deps/core.js';
+import {AUTO_VOICE, VOICE_ID, type ElevenLabsEngine} from './elevenlabs.js';
 import type {Models} from './models.js';
 import type {Side, VoiceService} from './service.js';
 import {voiceTab, type Settings} from './settings.js';
 
-export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings};
+export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings; elevenlabs: Pick<ElevenLabsEngine, 'voices'>};
 
-const NAMES = {local: 'local', gemini: 'Gemini'} as const;
+const NAMES = {local: 'local', gemini: 'Gemini', elevenlabs: 'ElevenLabs'} as const;
 const mb = (bytes: number): string => `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 const failed = (err: unknown): Error => commandError('failed', sanitizeText(err instanceof Error ? err.message : 'failed', 200));
 
@@ -20,7 +21,7 @@ async function status(rt: VoiceRuntime, ctx: CommandContext): Promise<void> {
 	printStyled(ctx, [
 		row('Recognition', s.hear),
 		row('Speaking', s.speak),
-		line(span('Voices'.padEnd(13), {tone: 'muted'}), `local ${prefs.localVoice}, Gemini ${prefs.geminiVoice}`),
+		line(span('Voices'.padEnd(13), {tone: 'muted'}), `local ${prefs.localVoice}, Gemini ${prefs.geminiVoice}, ElevenLabs ${prefs.elevenlabsVoice}`),
 		line(span('Local models'.padEnd(13), {tone: 'muted'}), missing.length === 0 ? 'downloaded' : `${mb(size)} to download: voice setup`),
 		line(span('The provider and the voices are chosen in the settings, tab Voice', {tone: 'muted'})),
 	]);
@@ -45,6 +46,33 @@ async function setup(rt: VoiceRuntime, ctx: CommandContext): Promise<void> {
 	}
 	const s = await rt.service.status();
 	for (const side of [s.hear, s.speak]) if (side.provider === 'local' && side.problem) return ctx.print(side.problem);
+}
+
+/** The voices of the user's ElevenLabs account, or the choice of one of them. */
+async function voices(rt: VoiceRuntime, ctx: CommandContext, chosen: string | undefined): Promise<void> {
+	if (chosen !== undefined && chosen !== AUTO_VOICE && !VOICE_ID.test(chosen)) throw commandError('usage', 'A voice is given by its id, see voice voices; "auto" picks one');
+	if (chosen === AUTO_VOICE) {
+		await rt.settings.set('elevenlabsVoice', AUTO_VOICE);
+		return ctx.print('✓ ElevenLabs speaks with the first voice of voice voices');
+	}
+	const all = await rt.elevenlabs.voices(ctx.signal).catch(err => {
+		throw failed(err);
+	});
+	if (chosen !== undefined) {
+		const voice = all.find(v => v.id === chosen);
+		if (!voice) throw commandError('failed', 'The ElevenLabs account has no such voice; add it to My Voices there first');
+		await rt.settings.set('elevenlabsVoice', chosen);
+		return ctx.print(`✓ ElevenLabs speaks with ${sanitizeText(voice.name, 60)}`);
+	}
+	if (all.length === 0) return ctx.print('The ElevenLabs account has no voices: add one in My Voices there');
+	const {elevenlabsVoice} = await rt.settings.load();
+	const used = elevenlabsVoice === AUTO_VOICE ? all[0]?.id : elevenlabsVoice;
+	printStyled(ctx, [
+		...all.map(v =>
+			line(v.id === used ? span('● ', {tone: 'ok'}) : '  ', `${v.id}  ${sanitizeText(v.name, 60)}`, span(`${v.ukrainian ? '  Ukrainian' : ''}${v.category === 'premade' ? '  leaves ElevenLabs on 31 December 2026' : ''}`, {tone: 'muted'})),
+		),
+		line(span('Choose one: voice voices <id>, or voice voices auto', {tone: 'muted'})),
+	]);
 }
 
 /** Says a phrase and recognises it: shows that both ways work, without a microphone. */
@@ -82,7 +110,14 @@ export function createVoiceCommand(rt: VoiceRuntime): Command {
 				usage: 'voice setup',
 				description: 'Download the models of local speech (about 740 MB, from Hugging Face)',
 				agent: 'confirm',
-				notes: ['Each file is pinned to one revision and checked by its SHA-256. Needed once; Gemini does not need it.'],
+				notes: ['Each file is pinned to one revision and checked by its SHA-256. Needed once; Gemini and ElevenLabs do not need it.'],
+			},
+			{
+				name: 'voices',
+				usage: 'voice voices [voice]',
+				description: 'The voices of your ElevenLabs account, or the one to speak with',
+				agent: 'confirm',
+				args: [{name: 'voice', description: 'Its id in the list; auto: the first of the list, Ukrainian ones before others', optional: true}],
 			},
 			{
 				name: 'test',
@@ -99,10 +134,12 @@ export function createVoiceCommand(rt: VoiceRuntime): Command {
 					return status(rt, ctx);
 				case 'setup':
 					return setup(rt, ctx);
+				case 'voices':
+					return voices(rt, ctx, rest[0]);
 				case 'test':
 					return check(rt, ctx, rest);
 				default:
-					throw commandError('usage', `Unknown subcommand "${sanitizeText(sub ?? '', 32)}". Usage: voice status|setup|test`);
+					throw commandError('usage', `Unknown subcommand "${sanitizeText(sub ?? '', 32)}". Usage: voice status|setup|voices|test`);
 			}
 		},
 	};

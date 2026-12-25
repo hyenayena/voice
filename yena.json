@@ -1,8 +1,8 @@
 {
 	"name": "voice",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"category": "io",
-	"description": "Speech for other modules: speech to text and text to speech, on this server or through Gemini",
+	"description": "Speech for other modules: speech to text and text to speech, on this server, through Gemini or ElevenLabs",
 	"runtime": "node",
 	"entry": "src/index.ts",
 	"install": "bin/install",
@@ -12,7 +12,8 @@
 		]
 	},
 	"credentials": {
-		"gemini-key": "read"
+		"gemini-key": "read",
+		"elevenlabs-key": "read"
 	},
 	"dependencies": {
 		"core": {

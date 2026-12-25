@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdtemp, readdir, readFile, writeFile} from 'node:fs/promises';
+import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
+import type {AddressInfo} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import {test} from 'node:test';
+import {test, type TestContext} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import type {CredentialAccount, Credentials, PluginHost} from '../../../src/api.js';
-import {geminiKey} from '../src/credentials.js';
+import {createVoiceCommand, type VoiceRuntime} from '../src/commands.js';
+import {providerKey} from '../src/credentials.js';
 import {checkCommandDocs} from '../src/deps/core.js';
+import {ElevenLabsEngine} from '../src/elevenlabs.js';
 import {VoiceError, type Engine} from '../src/engine.js';
 import {GeminiEngine, wav} from '../src/gemini.js';
 import plugin from '../src/index.js';
@@ -117,11 +121,15 @@ const account = (name: string, more: Partial<CredentialAccount> = {}): Credentia
 const credentials = (over: Partial<Credentials>): Credentials => ({available: () => true, list: async () => [], read: async () => undefined, ...over}) as Credentials;
 
 test('the Gemini key: none, not granted, and the first usable one', async () => {
-	await assert.rejects(geminiKey(undefined, noopLog), /account add/);
-	await assert.rejects(geminiKey(credentials({}), noopLog), /account add/);
-	await assert.rejects(geminiKey(credentials({list: () => Promise.reject(Object.assign(new Error('no'), {code: 'CREDENTIAL_ACCESS'}))}), noopLog), /account grant voice/);
+	await assert.rejects(providerKey('gemini', undefined, noopLog), /account add/);
+	await assert.rejects(providerKey('gemini', credentials({}), noopLog), /account add/);
+	await assert.rejects(providerKey('gemini', credentials({list: () => Promise.reject(Object.assign(new Error('no'), {code: 'CREDENTIAL_ACCESS'}))}), noopLog), /account grant voice/);
 	const c = credentials({list: async () => [account('off', {disabled: true}), account('g')], read: async name => `key-of-${name}`});
-	assert.equal(await geminiKey(c, noopLog), 'key-of-g');
+	assert.equal(await providerKey('gemini', c, noopLog), 'key-of-g');
+	const kinds: unknown[] = [];
+	const none = credentials({list: async kind => (kinds.push(kind), [])});
+	await assert.rejects(providerKey('elevenlabs', none, noopLog), /ElevenLabs needs an API key: account add <name> --kind elevenlabs-key/);
+	assert.deepEqual(kinds, ['elevenlabs-key']);
 });
 
 test('Gemini hears a recording and streams speech; its key goes only in the header', async () => {
@@ -185,7 +193,7 @@ function fakeEngine(name: string, calls: string[], problem?: string): Engine {
 test('the chosen provider serves each side; a failing local one never falls back to Gemini', async () => {
 	const settings = new Settings(await temp(), noopLog);
 	const calls: string[] = [];
-	const s = new VoiceService({local: fakeEngine('local', calls), gemini: fakeEngine('gemini', calls)}, settings, noopLog);
+	const s = new VoiceService({local: fakeEngine('local', calls), gemini: fakeEngine('gemini', calls), elevenlabs: fakeEngine('elevenlabs', calls)}, settings, noopLog);
 	assert.deepEqual(await s.status(), {hear: {provider: 'local', ready: true}, speak: {provider: 'local', ready: true}});
 	await assert.rejects(s.transcribe(Buffer.alloc(4)), /broken/);
 	assert.equal(await all(s.speak('hi')), 'hi');
@@ -200,7 +208,7 @@ test('the chosen provider serves each side; a failing local one never falls back
 	assert.equal(await all(s.speak('…')), '');
 	await assert.rejects(s.transcribe(Buffer.alloc(3)), /16-bit/);
 	await assert.rejects(s.transcribe(Buffer.alloc(32_000 * 121)), /120 seconds/);
-	const broken = new VoiceService({local: fakeEngine('local', calls, 'no models'), gemini: fakeEngine('gemini', calls)}, new Settings(await temp(), noopLog), noopLog);
+	const broken = new VoiceService({local: fakeEngine('local', calls, 'no models'), gemini: fakeEngine('gemini', calls), elevenlabs: fakeEngine('elevenlabs', calls)}, new Settings(await temp(), noopLog), noopLog);
 	await assert.rejects(broken.transcribe(Buffer.alloc(4)), /no models/);
 	assert.equal((await broken.status()).speak.problem, 'no models');
 });
@@ -210,9 +218,139 @@ test('settings refuse an unknown value and read a broken file as the defaults', 
 	const settings = new Settings(dir, noopLog);
 	await assert.rejects(settings.set('speak', 'other'), /Unknown option/);
 	await writeFile(path.join(dir, 'voice.json'), '{"hear":"gemini","speak":7}');
-	assert.deepEqual(await settings.load(), {hear: 'gemini', speak: 'local', localVoice: 'Siren', geminiVoice: 'Kore'});
+	assert.deepEqual(await settings.load(), {hear: 'gemini', speak: 'local', localVoice: 'Siren', geminiVoice: 'Kore', elevenlabsVoice: 'auto'});
 	await writeFile(path.join(dir, 'voice.json'), 'null');
 	assert.equal((await settings.load()).hear, 'local');
+});
+
+/** A server that answers as ElevenLabs' documentation says; the engine's requests to ElevenLabs go to it. */
+async function elevenLabs(t: TestContext, answer: (req: IncomingMessage, body: Buffer, res: ServerResponse) => void) {
+	const server = createServer(async (req, res) => {
+		const parts: Buffer[] = [];
+		for await (const p of req) parts.push(p as Buffer);
+		answer(req, Buffer.concat(parts), res);
+	});
+	await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+	t.after(() => {
+		server.closeAllConnections();
+		server.close();
+	});
+	const {port} = server.address() as AddressInfo;
+	return (key = 'the-key') => new ElevenLabsEngine(async () => key, (url, init) => fetch(url.replace('https://api.elevenlabs.io', `http://127.0.0.1:${port}`), init));
+}
+
+const VOICES = {
+	has_more: false,
+	voices: [
+		{voice_id: 'premadeVoice1', name: 'Old', category: 'premade', labels: {language: 'en'}},
+		{voice_id: 'englishVoice1', name: 'Own', category: 'generated', labels: {}},
+		{voice_id: 'ukrainian0001', name: 'Леся', category: 'professional', verified_languages: [{language: 'uk'}]},
+		{voice_id: '../evil', name: 'Bad'},
+	],
+};
+
+test('ElevenLabs hears a recording and streams speech with a Ukrainian voice of the account; its key goes only in the header', async t => {
+	const seen: {url: string; body: string}[] = [];
+	const make = await elevenLabs(t, (req, body, res) => {
+		assert.equal(req.headers['xi-api-key'], 'the-key');
+		seen.push({url: req.url ?? '', body: body.toString('latin1')});
+		if (req.url?.startsWith('/v2/voices')) return void res.end(JSON.stringify(VOICES));
+		if (req.url === '/v1/speech-to-text') return void res.end(JSON.stringify({language_code: 'ukr', text: ' Привіт ', words: []}));
+		res.write(Buffer.from([1, 2, 3]));
+		setTimeout(() => res.end(Buffer.from([4, 5, 6])), 30);
+	});
+	const e = make();
+	assert.equal(await e.hear(Buffer.alloc(6400, 7)), 'Привіт');
+	const form = seen[0]?.body ?? '';
+	for (const part of ['name="model_id"\r\n\r\nscribe_v3', 'name="file_format"\r\n\r\npcm_s16le_16', 'name="tag_audio_events"\r\n\r\nfalse', '\x07'.repeat(6400)]) assert.ok(form.includes(part));
+	assert.equal(await e.hear(Buffer.alloc(3000)), '');
+	assert.equal(seen.length, 1);
+
+	const got: Buffer[] = [];
+	for await (const p of e.speak('Їжак', 'auto')) got.push(p);
+	assert.deepEqual(Buffer.concat(got), Buffer.from([1, 2, 3, 4, 5, 6]));
+	assert.ok(got.every(p => p.length % 2 === 0));
+	await all(e.speak('Hello', 'auto'));
+	await all(e.speak('Hello', 'englishVoice1'));
+	assert.deepEqual(seen.slice(1).map(s => s.url), [
+		'/v2/voices?page_size=100&include_total_count=false',
+		'/v1/text-to-speech/ukrainian0001/stream?output_format=pcm_16000',
+		'/v1/text-to-speech/ukrainian0001/stream?output_format=pcm_16000',
+		'/v1/text-to-speech/englishVoice1/stream?output_format=pcm_16000',
+	]);
+	assert.deepEqual(JSON.parse(Buffer.from(seen[2]?.body ?? '', 'latin1').toString()), {text: 'Їжак', model_id: 'eleven_flash_v2_5', language_code: 'uk'});
+	assert.deepEqual(JSON.parse(seen[3]?.body ?? ''), {text: 'Hello', model_id: 'eleven_flash_v2_5'});
+	assert.deepEqual((await e.voices()).map(v => v.id), ['ukrainian0001', 'englishVoice1', 'premadeVoice1']);
+	assert.equal(seen.some(s => s.url.includes('the-key') || s.body.includes('the-key')), false);
+});
+
+test('ElevenLabs\' refusals are told in words of ours, without its message', async t => {
+	let status = 0;
+	let detail: unknown;
+	const make = await elevenLabs(t, (_req, _body, res) => {
+		res.statusCode = status;
+		res.end(typeof detail === 'string' ? detail : JSON.stringify({detail}));
+	});
+	const cases: [number, unknown, RegExp][] = [
+		[401, {code: 'invalid_api_key', message: 'SECRET'}, /refused the key.*account secret/],
+		[401, {status: 'quota_exceeded', message: 'SECRET'}, /credits are used up/],
+		[402, {code: 'insufficient_credits', message: 'SECRET'}, /credits are used up/],
+		[403, {code: 'insufficient_permissions', message: 'SECRET'}, /lacks a permission/],
+		[403, {code: 'subscription_required', message: 'SECRET'}, /paid plan/],
+		[404, {code: 'voice_not_found', message: 'SECRET'}, /voice voices/],
+		[429, {code: 'concurrent_limit_exceeded', message: 'SECRET'}, /try again/],
+		[503, 'SECRET', /answered 503/],
+		[422, [{msg: 'SECRET'}], /answered 422/],
+	];
+	for (const [s, d, words] of cases) {
+		status = s;
+		detail = d;
+		await assert.rejects(all(make().speak('a', 'englishVoice1')), (err: Error) => err instanceof VoiceError && words.test(err.message) && !err.message.includes('SECRET'));
+	}
+	status = 200;
+	detail = 'html';
+	await assert.rejects(make().hear(Buffer.alloc(6400)), /not understood/);
+	detail = '';
+	await assert.rejects(all(make().speak('a', 'englishVoice1')), /no speech/);
+	const cut = await elevenLabs(t, (_req, _body, res) => void res.write(Buffer.alloc(8), () => setTimeout(() => res.destroy(), 20)));
+	await assert.rejects(all(cut().speak('a', 'englishVoice1')), /stopped halfway/);
+	const off = new ElevenLabsEngine(async () => 'k', () => Promise.reject(new Error('dns')));
+	await assert.rejects(off.hear(Buffer.alloc(6400)), /cannot be reached/);
+	const stop = new AbortController();
+	const hang = await elevenLabs(t, () => stop.abort());
+	await assert.rejects(hang().hear(Buffer.alloc(6400), stop.signal), (err: Error) => !(err instanceof VoiceError));
+});
+
+test('Gemini hears and ElevenLabs speaks: the local engine is not even asked', async () => {
+	const settings = new Settings(await temp(), noopLog);
+	const calls: string[] = [];
+	const never = (): never => assert.fail('the local engine was used');
+	const local: Engine = {problem: never, hear: never, speak: never, warm: never};
+	const s = new VoiceService({local, gemini: fakeEngine('gemini', calls), elevenlabs: fakeEngine('elevenlabs', calls)}, settings, noopLog);
+	await settings.set('hear', 'gemini');
+	await settings.set('speak', 'elevenlabs');
+	assert.deepEqual(await s.status(), {hear: {provider: 'gemini', ready: true}, speak: {provider: 'elevenlabs', ready: true}});
+	await s.warm();
+	assert.equal(await s.transcribe(Buffer.alloc(4)), 'text');
+	assert.equal(await all(s.speak('hi')), 'hi');
+	await settings.set('elevenlabsVoice', 'ukrainian0001');
+	await all(s.speak('hi'));
+	assert.deepEqual(calls, ['gemini warm hear', 'elevenlabs warm speak', 'gemini hear', 'elevenlabs speak auto', 'elevenlabs speak ukrainian0001']);
+	await assert.rejects(settings.set('elevenlabsVoice', '../x'), /Unknown option/);
+});
+
+test('voice voices lists the account\'s voices and keeps the chosen one', async () => {
+	const settings = new Settings(await temp(), noopLog);
+	const cmd = createVoiceCommand({settings, elevenlabs: {voices: async () => [{id: 'ukrainian0001', name: 'Леся', category: 'professional', ukrainian: true}]}} as unknown as VoiceRuntime);
+	const out: string[] = [];
+	const run = (...args: string[]) => cmd.run(args, {print: t => out.push(t), clear() {}, exit() {}});
+	await run('voices');
+	assert.match(out.join('\n'), /● ukrainian0001\s+Леся\s+Ukrainian/);
+	await run('voices', 'ukrainian0001');
+	assert.equal((await settings.load()).elevenlabsVoice, 'ukrainian0001');
+	await assert.rejects(async () => run('voices', 'someoneElse1'), /no such voice/);
+	await run('voices', 'auto');
+	assert.equal((await settings.load()).elevenlabsVoice, 'auto');
 });
 
 test('the plugin gives other modules the service until it is disposed', async () => {

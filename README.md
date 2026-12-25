@@ -5,23 +5,25 @@ Speech for the other modules of [yenapi](https://github.com/hyenayena/yenapi): s
 ## Providers
 Chosen in yena's settings, tab **Voice**, separately for recognition and for speaking; a change applies at once.
 
-| | Local (default) | Gemini |
-|---|---|---|
-| Recognition | [Parakeet TDT 0.6B v3](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), 25 European languages, Ukrainian and English among them | `gemini-transcribe-1` |
-| Speaking | [liltts](https://huggingface.co/skypro1111/liltts), Ukrainian, voices Siren and Boyd; English words are read in a Ukrainian way | `gemini-3.8-flash-tts`; Ukrainian is not on Google's list of its languages |
-| Needs | about 740 MB of models and 190–220 MB of packages in the image; memory while in use: about 0.9 GB, 1.6 GB after a one-minute recording | a Gemini API key |
-| Your voice and text | stay on this server | go to Google |
+| | Local (default) | Gemini | ElevenLabs |
+|---|---|---|---|
+| Recognition | [Parakeet TDT 0.6B v3](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx), 25 European languages, Ukrainian and English among them | `gemini-transcribe-1`, Ukrainian (uk-UA) on its list | `scribe_v3`, Ukrainian on its list |
+| Speaking | [liltts](https://huggingface.co/skypro1111/liltts), Ukrainian, voices Siren and Boyd; English words are read in a Ukrainian way | `gemini-3.8-flash-tts`; Ukrainian is not on Google's list of its languages | `eleven_flash_v2_5`, Ukrainian on its list; a voice of your account |
+| Needs | about 740 MB of models and 190–220 MB of packages in the image; memory while in use: about 0.9 GB, 1.6 GB after a one-minute recording | a Gemini API key | an ElevenLabs API key |
+| Your voice and text | stay on this server | go to Google | go to ElevenLabs |
 
-A provider that fails says so; yena never switches to the other one by itself.
+A provider that fails says so; yena never switches to another one by itself. The two sides mix freely, e.g. Gemini hears and ElevenLabs speaks. With cloud providers alone nothing of the local side is needed: no models, no Python packages, no speech process.
 
 ## Setup
 - **Local**: the Python packages (ONNX Runtime, NumPy, num2words) come with the image: after `mod install voice` build it again on the server (`./yenapi build`, then `./yenapi rebuild`). Then once `voice setup`: it downloads the models from Hugging Face, each pinned to one revision and checked by SHA-256.
-- **Gemini**: `account add <name> gemini-key`, `account secret <name> key`, `account grant voice`, then choose Gemini in the settings.
+- **Gemini**: `account add <name> --kind gemini-key`, `account secret <name> key`, `account grant voice`, then choose Gemini in the settings.
+- **ElevenLabs**: the same with `--kind elevenlabs-key` (account 0.9.11; with an older one make the kind first: `account kind add elevenlabs-key key:secret!`). The key needs Text to Speech, Speech to Text and Voices (read). `voice voices` lists the voices of your account and `voice voices <id>` chooses one; until then the first of the list speaks, Ukrainian ones before others. ElevenLabs' default voices end on 31 December 2026, and its free plan cannot use Voice Library voices through the API.
 - `voice status` says what is chosen and what is missing; `voice test` says a phrase and recognises it again.
 
 ## Commands (`help voice`)
 - `voice status` (safe): the chosen providers and whether they are ready.
 - `voice setup` (confirm): download the local models.
+- `voice voices [voice]` (confirm): the voices of your ElevenLabs account, or the one to speak with.
 - `voice test [text]` (confirm): text → speech → text with the chosen providers.
 
 ## For modules (`src/public.ts`)
