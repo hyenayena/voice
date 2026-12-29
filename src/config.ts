@@ -23,6 +23,9 @@ export const ELEVENLABS = {
 export const LIMITS = {
 	hearSeconds: 120,
 	textChars: 4000,
+	/** Of a recording and a text a command is given; they go to the provider in parts. */
+	fileSeconds: 30 * 60,
+	fileChars: 30_000,
 	/** Requests waiting for the worker, the running one included. */
 	queue: 8,
 	/** The first request also loads the models. */

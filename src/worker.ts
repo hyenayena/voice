@@ -98,6 +98,7 @@ export class Worker {
 		child.stdout.on('data', (d: Buffer) => child === this.#child && this.#data(d));
 		child.stderr.setEncoding('utf8');
 		child.stderr.on('data', (s: string) => this.#log.debug('speech worker', {line: s.trim().slice(0, 300)}));
+		// quiet: "close" follows and tells
 		child.stdin.on('error', () => undefined);
 		child.on('error', () => child === this.#child && this.#broken('it does not start'));
 		child.on('close', code => child === this.#child && this.#broken(`it ended (${code ?? 'signal'})`));

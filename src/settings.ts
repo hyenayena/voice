@@ -1,7 +1,7 @@
-import {randomUUID} from 'node:crypto';
-import {mkdir, readFile, rename, rm, writeFile} from 'node:fs/promises';
+import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import type {Logger, SettingOption, SettingsTab} from '../../../src/api.js';
+import {writeFileAtomic} from './deps/host.js';
 import {AUTO_VOICE, VOICE_ID} from './elevenlabs.js';
 import {GEMINI_VOICES, LOCAL_VOICES, PROVIDERS} from './config.js';
 
@@ -43,14 +43,7 @@ export class Settings {
 		const known = key === 'elevenlabsVoice' ? value === AUTO_VOICE || VOICE_ID.test(value) : (CHOICES[key] as readonly string[]).includes(value);
 		if (!known) throw new Error('Unknown option');
 		const next = {v: 1, ...(await this.load()), [key]: value};
-		await mkdir(this.#dir, {recursive: true, mode: 0o700});
-		const tmp = path.join(this.#dir, `voice.json.${randomUUID()}.tmp`);
-		try {
-			await writeFile(tmp, `${JSON.stringify(next)}\n`, {mode: 0o600});
-			await rename(tmp, path.join(this.#dir, 'voice.json'));
-		} finally {
-			await rm(tmp, {force: true});
-		}
+		await writeFileAtomic(path.join(this.#dir, 'voice.json'), `${JSON.stringify(next)}\n`);
 		this.#log.info('voice setting set', {key, value});
 	}
 }

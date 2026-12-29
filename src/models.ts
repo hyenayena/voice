@@ -80,6 +80,7 @@ export class Models {
 			throw err;
 		} finally {
 			clearTimeout(timer);
+			// quiet: closed already, or the error above tells
 			await out.close().catch(() => undefined);
 			await rm(part, {force: true});
 		}

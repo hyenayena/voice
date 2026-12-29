@@ -14,9 +14,10 @@ import {checkCommandDocs} from '../src/deps/core.js';
 import {ElevenLabsEngine} from '../src/elevenlabs.js';
 import {VoiceError, type Engine} from '../src/engine.js';
 import {GeminiEngine, wav} from '../src/gemini.js';
+import {readWav, splitSpeech, splitText, toPcm} from '../src/sound.js';
 import plugin from '../src/index.js';
 import {LocalEngine} from '../src/local.js';
-import {noopLog} from '../src/log.js';
+import {noopLog} from '../src/deps/host.js';
 import {Models, type ModelFile} from '../src/models.js';
 import {voiceService} from '../src/public.js';
 import {VoiceService} from '../src/service.js';
@@ -103,10 +104,7 @@ test('a model file is kept only when whole and with its checksum', async () => {
 test('local speech says what it lacks, then works', async () => {
 	const dir = await temp();
 	const file: ModelFile = {path: 'a.bin', url: 'https://models.test/a', size: 1, sha256: ''};
-	let packages = false;
-	const e = new LocalEngine(new Models(dir, [file]), noopLog, {command, probe: async () => packages});
-	assert.match((await e.problem()) ?? '', /new image/);
-	packages = true;
+	const e = new LocalEngine(new Models(dir, [file]), noopLog, command);
 	assert.match((await e.problem()) ?? '', /voice setup/);
 	await writeFile(path.join(dir, 'a.bin'), 'x');
 	assert.equal(await e.problem(), undefined);
@@ -443,6 +441,65 @@ test('voice voices lists the account\'s voices and keeps the chosen one', async 
 	await assert.rejects(async () => run('voices', 'someoneElse1'), /no such voice/);
 	await run('voices', 'auto');
 	assert.equal((await settings.load()).elevenlabsVoice, 'auto');
+});
+
+test('a tone in stereo at 48 kHz becomes this module\'s audio; what is no WAV needs ffmpeg', async () => {
+	const frames = 4800;
+	const pcm = Buffer.alloc(frames * 4);
+	for (let i = 0; i < frames; i++) for (const c of [0, 2]) pcm.writeInt16LE(Math.round(8000 * Math.sin((2 * Math.PI * 200 * i) / 48_000)), i * 4 + c);
+	const file = wav(pcm);
+	file.writeUInt16LE(2, 22);
+	file.writeUInt32LE(48_000, 24);
+	const got = readWav(file)!;
+	assert.equal(got.length, 1600 * 2);
+	// A quarter of a period of 200 Hz.
+	assert.ok(Math.abs(got.readInt16LE(20 * 2) - 8000) < 100);
+	assert.equal(readWav(Buffer.from('OggS')), undefined);
+	assert.equal(readWav(file.subarray(0, 40)), undefined);
+	await assert.rejects(toPcm(Buffer.from('no sound'), undefined, '/nowhere/ffmpeg'), /Only 16-bit WAV/);
+});
+
+test('long speech is cut where it is quiet, long texts after a sentence, and nothing is lost', () => {
+	const second = 32_000;
+	const pcm = Buffer.alloc(second * 25, 0x20);
+	pcm.fill(0, second * 8, second * 8.5);
+	const parts = splitSpeech(pcm, 10);
+	assert.deepEqual(Buffer.concat(parts), pcm);
+	assert.ok(parts.every(p => p.length <= second * 10 && p.length % 2 === 0));
+	assert.ok(parts[0]!.length > second * 8 && parts[0]!.length < second * 8.5);
+	const text = 'One two three. '.repeat(20).trim();
+	const cut = splitText(text, 50);
+	assert.equal(cut.join(' '), text);
+	assert.ok(cut.every(p => p.length <= 50 && p.endsWith('.')));
+	assert.equal(splitText('x'.repeat(120), 50).join(''), 'x'.repeat(120));
+});
+
+test('say makes a file and hear reads one, with the provider that is named', async () => {
+	const settings = new Settings(await temp(), noopLog);
+	const calls: string[] = [];
+	const s = new VoiceService({local: fakeEngine('local', calls), gemini: fakeEngine('gemini', calls), elevenlabs: fakeEngine('elevenlabs', calls)}, settings, noopLog);
+	const kept = new Map<string, Buffer>([['f1', Buffer.from('From a file.')]]);
+	const files = {
+		sharedFiles: () => ({put: async (b: Buffer, name: string) => (kept.set('f2', b), {id: 'f2', name, path: `/s/${name}`, size: b.length})}),
+		readShared: async (id: string) => {
+			if (!kept.has(id)) throw new Error(`There is no file ${id}`);
+			return {file: {id, name: id, path: id, size: 1}, bytes: kept.get(id)!};
+		},
+	};
+	const command = (there: unknown) => createVoiceCommand({service: s, settings, files: async () => there} as unknown as VoiceRuntime);
+	const run = async (args: string[], there: unknown = files): Promise<string> => {
+		const out: string[] = [];
+		await command(there).run(args, {print: t => out.push(t), clear() {}, exit() {}});
+		return out.join('\n');
+	};
+	assert.match(await run(['say', 'hello', 'there', '--with', 'elevenlabs']), /^f2 {2}speech\.wav/);
+	assert.equal(kept.get('f2')!.toString('latin1', 0, 4), 'RIFF');
+	assert.equal(await run(['hear', 'f2', '--with', 'gemini']), 'text');
+	await run(['say', '--file', 'f1']);
+	assert.deepEqual(calls, ['elevenlabs speak auto', 'gemini hear', 'local speak Siren']);
+	for (const bad of [['say'], ['say', 'x', '--file', 'f1'], ['say', 'x', '--with', 'nobody'], ['hear'], ['hear', 'f2', '--file', 'f1']]) await assert.rejects(run(bad), /Usage|A provider is/);
+	await assert.rejects(run(['hear', 'f9']), /There is no file f9/);
+	await assert.rejects(run(['say', 'x'], null), /mod install files/);
 });
 
 test('the plugin gives other modules the service until it is disposed', async () => {

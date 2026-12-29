@@ -1,13 +1,16 @@
 import type {Command, CommandContext, StyledBlock} from '../../../src/api.js';
-import {VOICE_BYTES_PER_SECOND} from './config.js';
+import {LIMITS, PROVIDERS, VOICE_BYTES_PER_SECOND, type ProviderId} from './config.js';
 import {commandError, line, printStyled, sanitizeText, span} from './deps/core.js';
 import {AUTO_VOICE, VOICE_ID, type ElevenLabsEngine} from './elevenlabs.js';
+import type {Files} from './deps/files.js';
 import {VoiceError} from './engine.js';
+import {wav} from './gemini.js';
 import type {Models} from './models.js';
 import type {Side, VoiceService} from './service.js';
 import {voiceTab, type Settings} from './settings.js';
+import {splitSpeech, splitText, toPcm} from './sound.js';
 
-export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings; elevenlabs: Pick<ElevenLabsEngine, 'voices' | 'picked'>};
+export type VoiceRuntime = {service: VoiceService; models: Models; settings: Settings; elevenlabs: Pick<ElevenLabsEngine, 'voices' | 'picked'>; /** Where recordings are kept and taken from; undefined without the files module. */ files: () => Promise<Files | undefined>};
 
 const NAMES = {local: 'local', gemini: 'Gemini', elevenlabs: 'ElevenLabs'} as const;
 const mb = (bytes: number): string => `${Math.max(1, Math.round(bytes / 1e6))} MB`;
@@ -99,10 +102,76 @@ async function check(rt: VoiceRuntime, ctx: CommandContext, words: string[]): Pr
 	}
 }
 
+const SAY = 'voice say <text> [--file <file>] [--with <provider>]';
+const HEAR = 'voice hear <file> [--with <provider>]';
+
+function readArgs(args: readonly string[], line: string, flags: readonly string[]): {words: string[]; file?: string; provider?: ProviderId} {
+	const words: string[] = [];
+	const values: Record<string, string> = {};
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i]!;
+		if (a === '--') {
+			words.push(...args.slice(i + 1));
+			break;
+		}
+		if (!a.startsWith('--')) words.push(a);
+		else {
+			const value = args[++i];
+			if (!flags.includes(a) || !value || a in values) throw commandError('usage', `Usage: ${line}`);
+			values[a] = value;
+		}
+	}
+	const provider = values['--with'];
+	if (provider !== undefined && !(PROVIDERS as readonly string[]).includes(provider)) throw commandError('usage', `A provider is one of ${PROVIDERS.join(', ')}`);
+	return {words, ...(values['--file'] && {file: values['--file']}), ...(provider && {provider: provider as ProviderId})};
+}
+
+const filesOf = async (rt: VoiceRuntime): Promise<Files> => {
+	const files = await rt.files();
+	if (!files) throw commandError('failed', 'Recordings are kept by the files module; install it: mod install files');
+	return files;
+};
+
+/** Speech as a file any chat may take, from words or from a text file. */
+async function say(rt: VoiceRuntime, ctx: CommandContext, args: string[]): Promise<void> {
+	const o = readArgs(args, SAY, ['--file', '--with']);
+	if ((o.file === undefined) === (o.words.length === 0)) throw commandError('usage', `Usage: ${SAY}. Give the words or a text file, not both`);
+	const files = await filesOf(rt);
+	try {
+		const text = o.file === undefined ? o.words.join(' ') : (await files.readShared(o.file, files.readPlain)).bytes.toString('utf8');
+		if (text.includes('\0')) throw new VoiceError(`${o.file} is no text`);
+		if (text.length > LIMITS.fileChars) throw new VoiceError(`At most ${LIMITS.fileChars} characters are read into one file`);
+		const parts: Buffer[] = [];
+		for (const part of splitText(text)) for await (const pcm of rt.service.speak(part, {...(ctx.signal && {signal: ctx.signal}), ...(o.provider && {provider: o.provider})})) parts.push(pcm);
+		const pcm = Buffer.concat(parts);
+		if (pcm.length === 0) throw new VoiceError('There is nothing to say in it');
+		const f = await files.sharedFiles().put(wav(pcm), 'speech.wav', 'voice');
+		ctx.print(`${f.id}  ${f.name}  ${(pcm.length / VOICE_BYTES_PER_SECOND).toFixed(1)} s of speech  ${f.path}`);
+	} catch (err) {
+		throw failed(err);
+	}
+}
+
+/** The words of a recording among the files. */
+async function hear(rt: VoiceRuntime, ctx: CommandContext, args: string[]): Promise<void> {
+	const o = readArgs(args, HEAR, ['--with']);
+	if (o.words.length !== 1) throw commandError('usage', `Usage: ${HEAR}`);
+	const files = await filesOf(rt);
+	try {
+		const pcm = await toPcm((await files.readShared(o.words[0]!, files.readPlain)).bytes, ctx.signal);
+		if (pcm.length > LIMITS.fileSeconds * VOICE_BYTES_PER_SECOND) throw new VoiceError(`A recording is at most ${LIMITS.fileSeconds / 60} minutes long`);
+		const heard: string[] = [];
+		for (const part of splitSpeech(pcm)) heard.push(await rt.service.transcribe(part, {...(ctx.signal && {signal: ctx.signal}), ...(o.provider && {provider: o.provider})}));
+		ctx.print(sanitizeText(heard.filter(Boolean).join('\n'), 60_000) || '(nothing was heard)');
+	} catch (err) {
+		throw failed(err);
+	}
+}
+
 export function createVoiceCommand(rt: VoiceRuntime): Command {
 	return {
 		name: 'voice',
-		description: 'Speech to text and text to speech for other modules, such as the pin',
+		description: 'Speech to text and text to speech, for chats of any model and for other modules',
 		usage: 'voice <subcommand>',
 		args: [{name: 'subcommand', description: 'What to do; see the subcommands'}],
 		// Runs in the background service: the speech process is there, one for every window and pin.
@@ -111,6 +180,23 @@ export function createVoiceCommand(rt: VoiceRuntime): Command {
 		settings: voiceTab(rt.settings),
 		subcommands: [
 			{name: 'status', usage: 'voice status', description: 'The chosen providers and whether they are ready', agent: 'safe'},
+			{
+				name: 'say',
+				usage: SAY,
+				description: 'Reads a text aloud into a WAV file among the files (files list)',
+				agent: 'confirm',
+				args: [{name: 'text', description: 'What to say, without Markdown', optional: true, repeatable: true}],
+				options: [{name: '--file', value: '<file>', description: 'A text among the files instead: f1'}, {name: '--with', value: '<provider>', description: `${PROVIDERS.join(', ')} (default: the one in the settings)`}],
+			},
+			{
+				name: 'hear',
+				usage: HEAR,
+				description: 'The words of a recording among the files',
+				agent: 'confirm',
+				args: [{name: 'file', description: 'Its id: f1 (files put <path> gives one)'}],
+				options: [{name: '--with', value: '<provider>', description: `${PROVIDERS.join(', ')} (default: the one in the settings)`}],
+				notes: ['16-bit WAV; other formats when ffmpeg is on the server'],
+			},
 			{
 				name: 'setup',
 				usage: 'voice setup',
@@ -140,12 +226,16 @@ export function createVoiceCommand(rt: VoiceRuntime): Command {
 					return status(rt, ctx);
 				case 'setup':
 					return setup(rt, ctx);
+				case 'say':
+					return say(rt, ctx, rest);
+				case 'hear':
+					return hear(rt, ctx, rest);
 				case 'voices':
 					return voices(rt, ctx, rest[0]);
 				case 'test':
 					return check(rt, ctx, rest);
 				default:
-					throw commandError('usage', `Unknown subcommand "${sanitizeText(sub ?? '', 32)}". Usage: voice status|setup|voices|test`);
+					throw commandError('usage', `Unknown subcommand "${sanitizeText(sub ?? '', 32)}". Usage: voice status|say|hear|setup|voices|test`);
 			}
 		},
 	};
