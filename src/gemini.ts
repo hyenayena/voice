@@ -66,6 +66,7 @@ export class GeminiEngine implements Engine {
 			throw new VoiceError(limit.aborted ? 'Gemini did not answer in time' : 'Gemini cannot be reached');
 		}
 		if (!res.ok) {
+			// quiet: the refusal below tells
 			await res.body?.cancel().catch(() => undefined);
 			throw new VoiceError(refusal(res.status));
 		}
@@ -82,6 +83,7 @@ export class GeminiEngine implements Engine {
 			},
 			signal,
 		);
+		// quiet: not JSON: refused on the next line
 		const reply = (await res.json().catch(() => undefined)) as unknown;
 		if (!isObject(reply) || !Array.isArray(reply['steps'])) throw new VoiceError('Gemini\'s answer was not understood');
 		return list(reply['steps'])
@@ -139,7 +141,7 @@ async function* events(res: Response): AsyncGenerator<Record<string, unknown>> {
 				const event = JSON.parse(line.slice(5)) as unknown;
 				if (isObject(event)) yield event;
 			} catch {
-				// "[DONE]" and the like
+				// quiet: "[DONE]" and the like
 			}
 		}
 	}
